@@ -165,6 +165,33 @@ class SseClient {
 
       String buffer = '';
       String? currentEvent;
+      final dataLines = <String>[];
+
+      // 一帧收完（遇到空行，或流断了）才派发：同一帧的多条 data 行用 \n 拼接（SSE 规范）。
+      // 面板把「一行输出 + 换行」写成 `data: 行` 加一条空 data 行，逐条回调的话
+      // 页面分不清空行和行尾换行，空行就全丢了（APP #32）。行尾的裸 \r 原样保留。
+      // 返回 true 表示已安排重连，调用方必须立即停下，不再处理后续行。
+      bool dispatchFrame() {
+        final event = currentEvent;
+        currentEvent = null;
+        // 只有注释 / 心跳的帧没有 data 行，不派发；`data: ` 空载荷要派发（依赖流的 done 会用到）。
+        if (dataLines.isEmpty) return false;
+        final data = dataLines.join('\n');
+        dataLines.clear();
+        // 页面可能在上一帧的回调里 close() 或换了新连接。
+        if (_isStale(generation)) return false;
+        _onEvent?.call(SseEvent(event: event, data: data));
+
+        // 处理 done 事件的 reconnect
+        if (event == 'done' &&
+            data == 'reconnect' &&
+            _autoReconnect &&
+            !_isStale(generation)) {
+          _scheduleReconnect(generation, const Duration(seconds: 1));
+          return true;
+        }
+        return false;
+      }
 
       _subscription = response.stream
           .transform(utf8.decoder)
@@ -182,28 +209,21 @@ class SseClient {
                 if (line.startsWith('event: ')) {
                   currentEvent = line.substring(7).trim();
                 } else if (line.startsWith('data: ')) {
-                  final data = line.substring(6);
-                  _onEvent?.call(SseEvent(event: currentEvent, data: data));
-
-                  // 处理 done 事件的 reconnect
-                  if (currentEvent == 'done' &&
-                      data == 'reconnect' &&
-                      _autoReconnect &&
-                      !_isStale(generation)) {
-                    _scheduleReconnect(generation, const Duration(seconds: 1));
-                    return;
-                  }
-
-                  currentEvent = null;
+                  dataLines.add(line.substring(6));
                 } else if (line.isEmpty) {
-                  currentEvent = null;
+                  if (dispatchFrame()) return;
                 }
               }
             },
             onDone: () {
+              // 没等到空行就断了：已经收全的 data 行照样派发，别丢；
+              // buffer 里没收完的半行不要（可能是半句日志、半个 done 值）。
+              if (dispatchFrame()) return;
               if (!_isStale(generation)) _onDone?.call();
             },
             onError: (error) {
+              // 同 onDone：整段历史是一大帧，中途断线时已收到的部分也要先给页面。
+              if (dispatchFrame()) return;
               if (!_isStale(generation)) _onError?.call(error);
             },
             cancelOnError: true,

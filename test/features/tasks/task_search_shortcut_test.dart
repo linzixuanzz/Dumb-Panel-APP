@@ -1,5 +1,6 @@
 import 'package:daidai_app/core/network/api_endpoints.dart';
 import 'package:daidai_app/core/network/dio_client.dart';
+import 'package:daidai_app/features/tasks/providers/task_provider.dart';
 import 'package:daidai_app/features/tasks/views/task_list_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -109,6 +110,22 @@ void main() {
 
     await openPage(tester, '/?search=2001');
     expect(find.byType(EditableText), findsNothing);
+    await closePage(tester);
+  });
+
+  testWidgets('防抖期内点清空：旧关键词不会在清空之后写回去', (tester) async {
+    await openPage(tester, '/?search=3001');
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(TaskListPage)),
+    );
+    await tester.enterText(find.byType(EditableText), 'JD');
+    // 还在 300ms 防抖期内就点清空。
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byIcon(Icons.clear));
+    await tester.pump(const Duration(milliseconds: 400));
+    await pumpFrames(tester);
+
+    expect(container.read(taskProvider).keyword, '');
     await closePage(tester);
   });
 }

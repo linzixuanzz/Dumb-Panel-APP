@@ -163,6 +163,25 @@ void main() {
     }, () => sse);
   });
 
+  testWidgets('运行中的日志空行照原样显示（APP #32）', (tester) async {
+    DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {
+      if (options.path == ApiEndpoints.logById(_logId)) {
+        return _detail(kLogStatusRunning);
+      }
+      return jsonResponse(<String, dynamic>{});
+    });
+    final sse = _LiveSse();
+
+    await http.runWithClient(() async {
+      await _openPage(tester);
+      // 历史一帧（a、空行、b），随后实时来一条空行和一行 c。
+      sse.push('data: a\ndata: \ndata: b\ndata: \n\n${_lines(['', 'c'])}');
+      await _pump(tester, const Duration(milliseconds: 100));
+      expect(_buffer(tester).lines, ['a', '', 'b', '', 'c']);
+      await _closePage(tester);
+    }, () => sse.client);
+  });
+
   testWidgets('正常跑完：按详情显示绿色「成功」', (tester) async {
     var detailCalls = 0;
     DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {

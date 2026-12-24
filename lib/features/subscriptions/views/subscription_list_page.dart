@@ -182,6 +182,8 @@ class _SubscriptionListPageState extends ConsumerState<SubscriptionListPage> {
   @override
   void initState() {
     super.initState();
+    // subscriptionListProvider 是全局的，返回页面时关键词可能还在生效：搜索框要把它显示出来（APP #33）。
+    _searchController.text = ref.read(subscriptionListProvider).keyword;
     Future.microtask(() => ref.read(subscriptionListProvider.notifier).load());
     // 提前拉一次，用户点「新建」时下拉通常已经就绪。
     unawaited(_ensureSshKeys());
@@ -287,6 +289,8 @@ class _SubscriptionListPageState extends ConsumerState<SubscriptionListPage> {
                         ? IconButton(
                             icon: Icon(Icons.clear, size: 16, color: p.text3),
                             onPressed: () {
+                              // 先掐掉没触发的防抖，否则旧关键词会在清空之后写回去。
+                              _debounce?.cancel();
                               _searchController.clear();
                               ref
                                   .read(subscriptionListProvider.notifier)

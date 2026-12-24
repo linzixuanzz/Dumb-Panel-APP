@@ -248,7 +248,7 @@ void main() {
             : i % 97 == 0
             ? 'x NEEDLE $i'
             : 'line $i ok';
-        // SseClient 每条 data 行回调一次，页面每次 append 一行。
+        // SseClient 每帧回调一次，实时输出基本一帧一行，页面每次 append 一行。
         buffer.append([line]);
         index.sync(buffer);
       }

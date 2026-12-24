@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:daidai_app/core/auth/token_refresher.dart';
 import 'package:daidai_app/core/network/api_endpoints.dart';
@@ -7,6 +8,7 @@ import 'package:daidai_app/core/network/sse_client.dart';
 import 'package:daidai_app/core/storage/secure_storage.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 
 import '../../support/fake_http_adapter.dart';
 import '../../support/fake_sse_http_client.dart';
@@ -284,5 +286,116 @@ void main() {
     expect(await SecureStorage.getAccessToken(), 'access-old');
 
     client.close();
+  });
+
+  // APP #32：以前每条 data 行单独回调一次，页面分不清「空行」和「行尾换行」，空行全丢。
+  group('按 SSE 规范整帧派发', () {
+    /// 用 [stream] 当响应体连一次，返回收到的事件、错误和 onDone 次数。
+    Future<(List<SseEvent>, List<dynamic>, int)> run(
+      Stream<List<int>> Function() stream, {
+      bool autoReconnect = false,
+    }) async {
+      final httpClient = FakeSseHttpClient(
+        (_) => http.StreamedResponse(stream(), 200),
+      );
+      final client = SseClient(httpClientFactory: () => httpClient);
+      final events = <SseEvent>[];
+      final errors = <dynamic>[];
+      var doneCount = 0;
+      await client.connect(
+        path: streamPath,
+        autoReconnect: autoReconnect,
+        onEvent: events.add,
+        onError: errors.add,
+        onDone: () => doneCount++,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      client.close();
+      return (events, errors, doneCount);
+    }
+
+    Stream<List<int>> body(String text) => Stream.value(utf8.encode(text));
+
+    test('同一帧多条 data 行用 \\n 拼接，空 data 行保留', () async {
+      final (events, _, doneCount) = await run(
+        () => body('data: a\ndata: \ndata: b\ndata: \n\ndata: \ndata: \n\n'),
+      );
+      expect(events.map((e) => e.data), ['a\n\nb\n', '\n']);
+      expect(doneCount, 1);
+    });
+
+    test('一帧被拆成很多个网络分片：仍然只派发一次', () async {
+      final bytes = utf8.encode('data: 第一行\ndata: \ndata: 第三行\n\n');
+      final (events, _, _) = await run(
+        () => Stream.fromIterable(bytes.map((byte) => [byte])),
+      );
+      expect(events.map((e) => e.data), ['第一行\n\n第三行']);
+    });
+
+    test('裸 \\r 留在行尾，不跨帧拼接；心跳注释不产生事件', () async {
+      final (events, _, _) = await run(
+        () => body('data: 10%\r\n\n: ping\n\ndata: 20%\ndata: \n\n'),
+      );
+      expect(events.map((e) => e.data), ['10%\r', '20%\n']);
+    });
+
+    test('done 的空载荷照样派发，事件名不带到下一帧', () async {
+      final (events, _, _) = await run(
+        () => body('event: done\ndata: \n\ndata: x\n\n'),
+      );
+      expect(events.map((e) => (e.event, e.data)), [('done', ''), (null, 'x')]);
+    });
+
+    test('流结束时没等到空行的残留帧也派发，且在 onDone 之前', () async {
+      final (events, _, doneCount) = await run(
+        () => body('data: a\ndata: b\n'),
+      );
+      expect(events.map((e) => e.data), ['a\nb']);
+      expect(doneCount, 1);
+    });
+
+    test('中途断线：已收全的行先派发，再报错', () async {
+      final (events, errors, _) = await run(() async* {
+        yield utf8.encode('data: a\ndata: b\nda');
+        throw Exception('连接被重置');
+      });
+      expect(events.map((e) => e.data), ['a\nb']);
+      expect(errors, hasLength(1));
+    });
+
+    test('done: reconnect 派发后立即停止，同一分片里后面的帧不再处理', () async {
+      final (events, _, doneCount) = await run(
+        () => body('event: done\ndata: reconnect\n\ndata: 不该出现\n\n'),
+        autoReconnect: true,
+      );
+      expect(events.map((e) => e.data), ['reconnect']);
+      expect(doneCount, 0);
+    });
+
+    test('残留帧恰好是 done: reconnect：去重连，不当成连接结束', () async {
+      final (events, _, doneCount) = await run(
+        () => body('event: done\ndata: reconnect\n'),
+        autoReconnect: true,
+      );
+      expect(events.map((e) => e.data), ['reconnect']);
+      expect(doneCount, 0);
+    });
+
+    test('页面在回调里 close()：同一分片里后面的帧不再派发', () async {
+      final httpClient = FakeSseHttpClient(
+        (_) => sseResponse('data: 一\n\ndata: 二\n\n'),
+      );
+      final client = SseClient(httpClientFactory: () => httpClient);
+      final events = <String>[];
+      await client.connect(
+        path: streamPath,
+        onEvent: (event) {
+          events.add(event.data);
+          client.close();
+        },
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(events, ['一']);
+    });
   });
 }

@@ -1704,6 +1704,8 @@ class _TaskListPageState extends ConsumerState<TaskListPage> {
                               color: palette.text3,
                             ),
                             onPressed: () {
+                              // 先掐掉没触发的防抖，否则旧关键词会在清空之后写回去。
+                              _debounce?.cancel();
                               _searchController.clear();
                               setState(() {});
                               ref.read(taskProvider.notifier).setKeyword('');
@@ -3362,11 +3364,13 @@ class _TaskLiveLogPageState extends ConsumerState<TaskLiveLogPage> {
   void _applyLiveSnapshot(Map<String, dynamic> data, {bool initial = false}) {
     final rawLogs = data['logs'];
     final logs = rawLogs is List
-        ? rawLogs
-              .map((item) => item.toString())
-              .where((line) => line.trim().isNotEmpty)
-              .toList()
-        : const <String>[];
+        ? rawLogs.map((item) => item.toString()).toList()
+        : <String>[];
+    // 只去掉末尾换行切出来的那个空串，中间的空行是脚本真实输出（APP #32），
+    // 与下面 SSE、latest-log 同一个口径。
+    if (logs.isNotEmpty && logs.last.isEmpty) {
+      logs.removeLast();
+    }
     final done = data['done'] == true;
     final status = (data['status'] as num?)?.toDouble();
     final isRunning = !done && status == 2;
@@ -3619,7 +3623,11 @@ class _TaskLiveLogPageState extends ConsumerState<TaskLiveLogPage> {
           return;
         }
         final newLines = event.data.replaceAll('\r\n', '\n').split('\n');
-        newLines.removeWhere((l) => l.isEmpty);
+        // 只去掉末尾换行切出来的那个空串，中间的空行要保留（APP #32），
+        // 重连时才和面板重放的历史逐行对得上（同 LogStreamPage 的 _splitLines）。
+        if (newLines.last.isEmpty) {
+          newLines.removeLast();
+        }
         if (newLines.isEmpty) return;
         final wasEmpty = _log.isEmpty;
         if (_logFromSse) {

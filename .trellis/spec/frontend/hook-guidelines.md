@@ -480,7 +480,7 @@ const Duration kLogSettleRetryDelay = Duration(milliseconds: 500); // 每次查�
 1. 正文任一时刻只有一个来源：快照（`_logFromSse == false`）或 SSE（`true`），**两者不拼接**。
 2. 快照只负责先给用户看点东西：`_resetReplayBuffer()` 在 `!_logFromSse` 时只 `_replayBuffer.clear()`；
    只有 SSE 来的内容才 `reset(_log.lines, skipLeading: _log.droppedCount)`。
-3. 第一条 SSE data（`SseClient` 每条 `data:` 行回调一次，所以就是历史第一行）：
+3. 第一条 SSE data（`SseClient` 整帧回调一次，通常就是整段历史；历史里有裸 `\r` 时会分成多帧）：
    `_logFromSse = true` + `_log.replaceAll(newLines)`，**不过** `consume`；之后照常 `consume` → `append`。
 4. `_applyLiveSnapshot` 只在 `!_logFromSse` 时 `replaceAll(logs)`：SSE 出错降级轮询、再连上时，
    正文仍是 SSE 的内容，重放去重对得上。快照说「还有内容、任务已不在跑、也不在排队」（别处点了停止，宽限期里 TinyLog 还在）时

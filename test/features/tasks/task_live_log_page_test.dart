@@ -216,13 +216,15 @@ void main() {
 
   testWidgets('4KB 边界恰好落在第 2 行行首：快照不拿去去重，SSE 重放的历史一行都不被吞', (tester) async {
     // 钉住 _resetReplayBuffer 里「正文还是快照就不交给 SseReplayBuffer」那道保护。
-    // 这里的快照每一行都完整、正好是历史第 2 行起的全部内容。SseClient 每条 data 行单独回调一次：
+    // 这里的快照每一行都完整、正好是历史第 2 行起的全部内容。SseClient 每帧回调一次，这里每行单独一帧：
     // 要是快照被当成去重前缀，第 1 行换掉正文之后，第 2 行起逐行都和快照对得上，
     // 会被当成重放整段吞掉，正文只剩第 1 行。上面那条用例的快照首行是半截，第一处就对不上，钉不住它。
     final history = _historyAlignedAtSecondLine();
     final snapshot = _liveLogsSnapshot(history);
     // 前提自检：快照确实从第 2 行开始、每行完整（最后的空串是结尾换行切出来的）。
     expect(snapshot, [...history.skip(1), '']);
+    // 整段历史放在一帧里的话，第一次回调就全换掉了，钉不住去重那一步，所以逐行分帧。
+    final body = _liveLines(history);
 
     DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {
       if (options.path == ApiEndpoints.taskLiveLogs(_taskId)) {
@@ -230,7 +232,7 @@ void main() {
       }
       return jsonResponse(<String, dynamic>{});
     });
-    final sse = FakeSseHttpClient((_) => sseResponse(_historyFrame(history)));
+    final sse = FakeSseHttpClient((_) => sseResponse(body));
 
     await http.runWithClient(() async {
       await _openPage(tester);
@@ -241,6 +243,58 @@ void main() {
 
       await _closePage(tester);
     }, () => sse);
+  });
+
+  testWidgets('空行照原样显示（APP #32）：历史、实时行、重连重放三处都对得上', (tester) async {
+    DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {
+      if (options.path == ApiEndpoints.taskLiveLogs(_taskId)) {
+        return _liveLogs(const ['a', '', 'b', ''], status: 2);
+      }
+      return jsonResponse(<String, dynamic>{});
+    });
+    var connections = 0;
+    final second = _LiveSse();
+    final sse = FakeSseHttpClient((request) {
+      connections++;
+      if (connections > 1) return second.client.send(request);
+      // 历史一帧，随后实时来一条空行和一行正文，再要求重连。
+      return sseResponse(
+        '${_historyFrame(['a', '', 'b'])}${_liveLines(['', 'c'])}'
+        'event: done\ndata: reconnect\n\n',
+      );
+    });
+
+    await http.runWithClient(() async {
+      await _openPage(tester);
+      expect(_buffer(tester).lines, ['a', '', 'b', '', 'c']);
+
+      await tester.pump(const Duration(seconds: 1));
+      // 重连后面板从头重放，多了一条空行和一行 d。
+      second.push(_historyFrame(['a', '', 'b', '', 'c', '', 'd']));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(connections, 2);
+      expect(_buffer(tester).lines, ['a', '', 'b', '', 'c', '', 'd']);
+
+      await _closePage(tester);
+    }, () => sse);
+  });
+
+  testWidgets('只有 live-logs 快照可看时空行也保留，只去掉末尾换行切出的空串', (tester) async {
+    DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {
+      if (options.path == ApiEndpoints.taskLiveLogs(_taskId)) {
+        return _liveLogs(const ['a', '', 'b', ''], status: 2);
+      }
+      return jsonResponse(<String, dynamic>{});
+    });
+    final sse = _LiveSse();
+
+    await http.runWithClient(() async {
+      await _openPage(tester);
+      expect(_buffer(tester).lines, ['a', '', 'b']);
+      await _closePage(tester);
+    }, () => sse.client);
   });
 
   for (final payload in ['finished', 'finished-late']) {

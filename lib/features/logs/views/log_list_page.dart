@@ -294,6 +294,9 @@ class _LogListPageState extends ConsumerState<LogListPage> {
   @override
   void initState() {
     super.initState();
+    // logListProvider 是全局的，返回页面时关键词可能还在生效：搜索框要把它显示出来（APP #33）。
+    _searchController.text = ref.read(logListProvider).keyword;
+    // 单任务日志页读到的是路由给它的那份独立 provider，不会带入标签页的关键词。
     _lifecycle = AppLifecycleListener(
       onHide: () {
         _inBackground = true;
@@ -698,6 +701,8 @@ class _LogListPageState extends ConsumerState<LogListPage> {
                   ),
                   tooltip: '清空',
                   onPressed: () {
+                    // 先掐掉没触发的防抖，否则旧关键词会在清空之后写回去。
+                    _debounce?.cancel();
                     _searchController.clear();
                     setState(() {});
                     ref.read(logListProvider.notifier).setKeyword('');

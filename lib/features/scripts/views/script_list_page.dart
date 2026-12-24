@@ -567,6 +567,8 @@ class _ScriptListPageState extends ConsumerState<ScriptListPage> {
   @override
   void initState() {
     super.initState();
+    // scriptProvider 是全局的，返回页面时关键词可能还在生效：搜索框要把它显示出来（APP #33）。
+    _searchController.text = ref.read(scriptProvider).keyword;
     Future.microtask(() async {
       final favorites = await SecureStorage.getUiStateList(
         _favoriteScriptsStorageKey,

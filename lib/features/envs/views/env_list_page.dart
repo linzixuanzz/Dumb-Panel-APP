@@ -757,6 +757,8 @@ class _EnvListPageState extends ConsumerState<EnvListPage> {
   @override
   void initState() {
     super.initState();
+    // envListProvider 是全局的，返回页面时关键词可能还在生效：搜索框要把它显示出来（APP #33）。
+    _searchController.text = ref.read(envListProvider).keyword;
     Future.microtask(() => ref.read(envListProvider.notifier).load());
   }
 
