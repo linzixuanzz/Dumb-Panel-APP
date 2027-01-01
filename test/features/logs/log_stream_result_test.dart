@@ -633,4 +633,43 @@ void main() {
       await _closePage(tester);
     }, () => sse.client);
   });
+
+  testWidgets('conc 日志能按账号看（面板 #211）：历史与运行中都有账号条', (tester) async {
+    const lines = ['[JD_COOKIE#1] a', '[JD_COOKIE#2] b', '[JD_COOKIE#1] c'];
+    for (final running in [false, true]) {
+      DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {
+        if (options.path == ApiEndpoints.logById(_logId)) {
+          return jsonResponse({
+            'data': {
+              'id': _logId,
+              'task_id': _taskId,
+              'task_name': '京东签到',
+              'content': running ? '' : lines.join('\n'),
+              'status': running ? kLogStatusRunning : kLogStatusSuccess,
+              'started_at': '2026-11-20T10:00:00Z',
+              'created_at': '2026-11-20T10:00:00Z',
+            },
+          });
+        }
+        return jsonResponse(<String, dynamic>{});
+      });
+      final sse = _LiveSse();
+
+      await http.runWithClient(() async {
+        await _openPage(tester);
+        if (running) {
+          sse.push(_lines(lines));
+          await _pump(tester, const Duration(milliseconds: 100));
+        }
+        await tester.tap(find.byKey(const Key('fullscreen-log-account-1')));
+        await _pump(tester, const Duration(milliseconds: 100));
+        expect(
+          _buffer(tester).lines,
+          [lines[0], lines[2]],
+          reason: 'running=$running',
+        );
+        await _closePage(tester);
+      }, () => sse.client);
+    }
+  });
 }

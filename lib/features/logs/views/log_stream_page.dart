@@ -628,6 +628,7 @@ class _LogStreamPageState extends ConsumerState<LogStreamPage> {
       statusLabel: _status,
       statusTone: _resolveTone(),
       buffer: _log,
+      enableAccountFilter: true,
       loading: _loading,
       emptyMessage: _done ? '无日志内容' : '等待日志...',
       follow: _follow,

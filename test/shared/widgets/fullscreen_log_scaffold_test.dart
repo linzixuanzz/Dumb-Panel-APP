@@ -19,6 +19,25 @@ const _stopKey = Key('fullscreen-log-stop');
 const _menuKey = Key('fullscreen-log-menu');
 const _pillKey = Key('fullscreen-log-status-pill');
 const _bannerKey = Key('fullscreen-log-error-banner');
+const _accountBarKey = Key('fullscreen-log-account-bar');
+
+/// 账号条上的一颗胶囊，null 为「全部」。
+Finder _account(int? tag) =>
+    find.byKey(Key('fullscreen-log-account-${tag ?? 'all'}'));
+
+/// conc 按账号并发时面板给每行加的前缀。
+String _conc(int tag, String text) => '[JD_COOKIE#$tag] $text';
+
+/// 数 lineAt 被调了几次，用来钉住「逐行追加不重扫」。
+class _CountingBuffer extends LogLineBuffer {
+  int reads = 0;
+
+  @override
+  String lineAt(int index) {
+    reads++;
+    return super.lineAt(index);
+  }
+}
 
 final _ansi = RegExp(r'\x1b\[[0-9;?]*[A-Za-z]');
 
@@ -46,6 +65,11 @@ FullscreenLogScaffold _scaffold(
   String emptyMessage = '无日志内容',
   String? copySuccessToast,
   String? truncatedCopyHint,
+  bool enableAccountFilter = false,
+  bool follow = true,
+  String? truncatedHint,
+  String? truncatedActionLabel,
+  VoidCallback? onTruncatedAction,
 }) => FullscreenLogScaffold(
   title: '签到脚本',
   subtitle: subtitle,
@@ -63,6 +87,11 @@ FullscreenLogScaffold _scaffold(
   menuBusy: menuBusy,
   copySuccessToast: copySuccessToast,
   truncatedCopyHint: truncatedCopyHint,
+  enableAccountFilter: enableAccountFilter,
+  follow: follow,
+  truncatedHint: truncatedHint,
+  truncatedActionLabel: truncatedActionLabel,
+  onTruncatedAction: onTruncatedAction,
 );
 
 /// 运行态胶囊在呼吸、转圈是无限动画，不能 pumpAndSettle，固定推几帧。
@@ -1083,6 +1112,518 @@ void main() {
       await tester.tap(chip);
       await tester.pump();
       expect(opened, 0);
+      await _close(tester);
+    });
+  });
+
+  group('按账号查看（面板 issue #211）', () {
+    LogLineBuffer shown(WidgetTester tester) =>
+        tester.widget<LogView>(find.byType(LogView)).buffer;
+
+    bool isSelected(WidgetTester tester, int? tag) =>
+        tester.widget<Semantics>(_account(tag)).properties.selected!;
+
+    Future<void> open(
+      WidgetTester tester,
+      LogLineBuffer buffer, {
+      bool follow = true,
+    }) async {
+      await tester.pumpWidget(
+        _app(_scaffold(buffer, enableAccountFilter: true, follow: follow)),
+      );
+      await _settle(tester);
+    }
+
+    Future<void> pick(WidgetTester tester, int? tag) async {
+      await tester.ensureVisible(_account(tag));
+      await tester.tap(_account(tag));
+      await _settle(tester);
+    }
+
+    testWidgets('不足两个账号不出现；说明行、普通方括号行不算账号', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([
+          '[按账号并发] 共 2 个账号',
+          '[08:00:01] 开始运行',
+          '[a b#3] 变量名里不会有空格',
+          '[JD_COOKIE#4]后面没有空格',
+          '  ${_conc(5, '不在行首')}',
+          _conc(1, 'start'),
+          _conc(1, 'again'),
+        ]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      expect(find.byKey(_accountBarKey), findsNothing);
+
+      // 第二个账号一来就出现，按序号升序排，默认是「全部」。
+      buffer.append([_conc(10, 'hi')]);
+      buffer.append([_conc(2, 'hi')]);
+      await tester.pump();
+      expect(find.byKey(_accountBarKey), findsOneWidget);
+      final lefts = [
+        for (final tag in [null, 1, 2, 10]) tester.getRect(_account(tag)).left,
+      ];
+      expect(lefts, [...lefts]..sort());
+      expect(isSelected(tester, null), isTrue);
+      expect(identical(shown(tester), buffer), isTrue);
+
+      await _close(tester);
+    });
+
+    testWidgets('没开 enableAccountFilter：同样的内容也不出现', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b')]);
+      addTearDown(buffer.dispose);
+      await tester.pumpWidget(_app(_scaffold(buffer)));
+      await _settle(tester);
+      buffer.append([_conc(3, 'c')]);
+      await tester.pump();
+      expect(find.byKey(_accountBarKey), findsNothing);
+      await _close(tester);
+    });
+
+    testWidgets('选中、继续追加、切换、恢复；行数和复制始终是完整日志', (tester) async {
+      final copied = _mockClipboard(tester);
+      final all = ['开始', _conc(1, 'a1'), _conc(2, 'b1'), _conc(1, 'a2')];
+      final buffer = LogLineBuffer()..replaceAll(all);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+
+      await pick(tester, 1);
+      expect(isSelected(tester, 1), isTrue);
+      expect(isSelected(tester, null), isFalse);
+      expect(shown(tester).lines, [all[1], all[3]]);
+      expect(find.text(all[2]), findsNothing);
+
+      // 逐行来、一次来几行，都只接这个账号的。
+      final more = [_conc(2, 'b2'), _conc(1, 'a3'), '结束', _conc(1, 'a4')];
+      buffer.append([more[0]]);
+      buffer.append(more.skip(1));
+      await _settle(tester);
+      expect(shown(tester).lines, [all[1], all[3], more[1], more[3]]);
+      expect(find.text(more[3]), findsOneWidget);
+
+      expect(find.text('任务 #7 · 8 行'), findsOneWidget);
+      await tester.tap(find.byKey(_copyKey));
+      await tester.pump();
+      expect(copied.last, [...all, ...more].join('\n'));
+
+      await pick(tester, 2);
+      expect(shown(tester).lines, [all[2], more[0]]);
+
+      await pick(tester, null);
+      expect(isSelected(tester, null), isTrue);
+      expect(identical(shown(tester), buffer), isTrue);
+
+      await _close(tester);
+    });
+
+    testWidgets('颜色只在这个账号自己的行之间延续', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([
+          _conc(1, 'plain'),
+          _conc(2, '\x1b[31mred on'),
+          _conc(1, 'still plain'),
+          _conc(2, 'still red'),
+        ]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      final plain = buffer.ansiStateAt(0);
+      // 整份日志里 #2 的红色会染到后面 #1 的行。
+      expect(buffer.ansiStateAt(2), isNot(plain));
+      await pick(tester, 1);
+      expect(shown(tester).ansiStateAt(1), plain);
+      await pick(tester, 2);
+      expect(shown(tester).ansiStateAt(1), isNot(plain));
+      await _close(tester);
+    });
+
+    testWidgets('切换账号：运行中贴底跟随，静态日志从顶部开始', (tester) async {
+      for (final follow in [true, false]) {
+        final buffer = LogLineBuffer()
+          ..replaceAll([
+            for (var i = 0; i < 600; i++) _conc(i % 2 + 1, 'line $i'),
+          ]);
+        addTearDown(buffer.dispose);
+        await open(tester, buffer, follow: follow);
+        // 先翻离默认位置，切换后不能带着旧的滚动位置。
+        await tester.drag(find.byType(LogView), Offset(0, follow ? 400 : -400));
+        await _settle(tester);
+
+        await pick(tester, 2);
+        expect(
+          find.text(_conc(2, follow ? 'line 599' : 'line 1')),
+          findsOneWidget,
+          reason: 'follow=$follow',
+        );
+        expect(find.textContaining('恢复跟随'), findsNothing);
+        expect(buffer.holdTrim, isFalse);
+        await _close(tester);
+      }
+    });
+
+    testWidgets('replaceAll：序号还在就接着看它，不在了按「全部」显示', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b'), _conc(3, 'c')]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      await pick(tester, 2);
+
+      buffer.replaceAll([_conc(1, 'x'), _conc(2, 'y'), _conc(2, 'z')]);
+      await _settle(tester);
+      expect(shown(tester).lines, [_conc(2, 'y'), _conc(2, 'z')]);
+      expect(_account(3), findsNothing);
+
+      buffer.replaceAll([_conc(1, 'x'), _conc(3, 'y')]);
+      await _settle(tester);
+      expect(identical(shown(tester), buffer), isTrue);
+      expect(isSelected(tester, null), isTrue);
+      expect(_account(2), findsNothing);
+      await _close(tester);
+    });
+
+    testWidgets('清空：账号条收起，选择复位成「全部」', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b')]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      await pick(tester, 2);
+
+      buffer.clear();
+      await _settle(tester);
+      expect(find.byKey(_accountBarKey), findsNothing);
+      expect(find.text('无日志内容'), findsOneWidget);
+
+      // 重新运行，同一个序号又来了：不会自己又被过滤。
+      buffer.append([_conc(1, 'c'), _conc(2, 'd')]);
+      await _settle(tester);
+      expect(isSelected(tester, null), isTrue);
+      expect(identical(shown(tester), buffer), isTrue);
+      await _close(tester);
+    });
+
+    testWidgets('搜索与首处报错只看当前账号，切换后游标归零', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([
+          _conc(1, 'token a'),
+          _conc(2, 'token b'),
+          _conc(2, 'Error: 令牌已失效'),
+          _conc(1, 'token c'),
+          _conc(1, 'token d'),
+        ]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      expect(find.byKey(_firstErrorKey), findsOneWidget);
+
+      await tester.tap(find.byTooltip('页内搜索'));
+      await tester.pump();
+      await tester.enterText(find.byType(TextField), 'token');
+      await tester.pump();
+      await tester.tap(find.byTooltip('下一处匹配'));
+      await tester.pump();
+      expect(find.text('2/4'), findsOneWidget);
+
+      await pick(tester, 1);
+      expect(find.text('1/3'), findsOneWidget);
+      expect(find.byKey(_firstErrorKey), findsNothing);
+      buffer.append([_conc(2, 'token e'), _conc(1, 'token f')]);
+      await tester.pump();
+      expect(find.text('1/4'), findsOneWidget);
+
+      await pick(tester, 2);
+      expect(find.text('1/2'), findsOneWidget);
+      await tester.tap(find.byKey(_firstErrorKey));
+      await tester.pump();
+      // 行号按眼前这份内容数，和行号栏对得上。
+      expect(find.text('已定位至第 2 行报错输出'), findsOneWidget);
+      await _close(tester);
+    });
+
+    testWidgets('逐行追加：不整页重建，也不重扫已经看过的行', (tester) async {
+      final buffer = _CountingBuffer()
+        ..replaceAll([
+          for (var i = 0; i < 4000; i++) _conc(i % 4 + 1, 'line $i'),
+        ]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+
+      for (final tag in [null, 2]) {
+        await pick(tester, tag);
+        final before = tester.widget<LogView>(find.byType(LogView));
+        // 只数追加那一刻同步发生的读取，不含 LogView 画可见行。
+        var reads = 0;
+        for (var i = 0; i < 400; i++) {
+          buffer.reads = 0;
+          buffer.append([_conc(i % 4 + 1, 'more $i')]);
+          reads += buffer.reads;
+          if (i % 20 == 19) await tester.pump();
+        }
+        // 每行最多读两次：看账号前缀一次、判报错一次。
+        expect(reads, lessThanOrEqualTo(2 * 400), reason: 'tag=$tag');
+        expect(
+          identical(tester.widget<LogView>(find.byType(LogView)), before),
+          isTrue,
+          reason: 'tag=$tag 没有新序号时不该整页重建',
+        );
+      }
+      await _close(tester);
+    });
+
+    testWidgets('命中区 ≥ 44dp、选中态语义、360dp 大字号下横滑不溢出', (tester) async {
+      _setView(tester, 360, textScale: 1.3);
+      final handle = tester.ensureSemantics();
+      final buffer = LogLineBuffer()
+        ..replaceAll([for (var i = 1; i <= 20; i++) _conc(i, 'x')]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      expect(tester.takeException(), isNull);
+      for (final tag in <int?>[null, 1, 20]) {
+        final size = tester.getSize(_account(tag));
+        expect(size.width, greaterThanOrEqualTo(_min), reason: '$tag');
+        expect(size.height, greaterThanOrEqualTo(_min), reason: '$tag');
+      }
+
+      await tester.ensureVisible(_account(20));
+      await tester.pump();
+      // 点在胶囊上方的留白处也算数。
+      await tester.tapAt(
+        tester.getRect(_account(20)).topCenter + const Offset(0, 2),
+      );
+      await _settle(tester);
+      expect(shown(tester).lines, [_conc(20, 'x')]);
+      expect(
+        tester.getSemantics(_account(20)),
+        isSemantics(
+          label: '#20',
+          isButton: true,
+          isSelected: true,
+          hasTapAction: true,
+        ),
+      );
+      expect(
+        tester.getSemantics(_account(19)),
+        isSemantics(label: '#19', isButton: true, isSelected: false),
+      );
+      handle.dispose();
+      await _close(tester);
+    });
+
+    testWidgets('胶囊文字在各种日志底色上都 ≥ 4.5:1', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b')]);
+      addTearDown(buffer.dispose);
+      for (final (theme, configured) in [
+        (AppTheme.light(), null),
+        (AppTheme.dark(), null),
+        (AppTheme.light(), const Color(0xFF2E3440)),
+        (AppTheme.dark(), const Color(0xFFFFFFFF)),
+      ]) {
+        await tester.pumpWidget(
+          _app(
+            _scaffold(
+              buffer,
+              enableAccountFilter: true,
+              configured: configured,
+            ),
+            theme: theme,
+          ),
+        );
+        await tester.pump();
+        final bar = resolveLogSurfaceTheme(
+          configured,
+          themeBrightness: theme.brightness,
+        ).barBackground;
+        for (final tag in [null, 1]) {
+          final chip = tester.widget<Container>(
+            find.descendant(
+              of: _account(tag),
+              matching: find.byType(Container),
+            ),
+          );
+          final text = tester.widget<Text>(
+            find.descendant(of: _account(tag), matching: find.byType(Text)),
+          );
+          expect(
+            logContrastRatio(
+              text.style!.color!,
+              Color.alphaBlend((chip.decoration! as BoxDecoration).color!, bar),
+            ),
+            greaterThanOrEqualTo(kLogMinTextContrast),
+            reason: '$configured / ${theme.brightness} / $tag',
+          );
+        }
+      }
+      await _close(tester);
+    });
+
+    testWidgets('源缓冲区截断：账号视图说明前面还有，一行不剩时也说清楚', (tester) async {
+      var downloads = 0;
+      final buffer = LogLineBuffer(maxLines: 6)
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b'), _conc(3, 'c')]);
+      addTearDown(buffer.dispose);
+      await tester.pumpWidget(
+        _app(
+          _scaffold(
+            buffer,
+            enableAccountFilter: true,
+            truncatedHint: '去别处下载',
+            truncatedActionLabel: '下载完整日志',
+            onTruncatedAction: () => downloads++,
+          ),
+        ),
+      );
+      await _settle(tester);
+      await pick(tester, 2);
+      expect(find.textContaining('日志过长'), findsNothing);
+
+      // 正看着 #2 时源缓冲区开始丢行：页面跟着补上说明。
+      buffer.append([for (var i = 0; i < 6; i++) _conc(i % 2 + 2, 'd$i')]);
+      await _settle(tester);
+      expect(buffer.droppedCount, 3);
+      expect(find.text('日志过长，更早的部分未显示。去别处下载'), findsOneWidget);
+      await tester.tap(find.text('下载完整日志'));
+      expect(downloads, 1);
+
+      // #1 的行全被丢掉了。
+      await pick(tester, 1);
+      expect(find.text('这个账号的日志已超出显示范围'), findsOneWidget);
+      expect(find.text('去别处下载'), findsOneWidget);
+      expect(find.text('无日志内容'), findsNothing);
+      await tester.tap(find.text('下载完整日志'));
+      expect(downloads, 2);
+
+      // 这个账号又有输出：接着显示。
+      buffer.append([_conc(1, 'back')]);
+      await _settle(tester);
+      expect(shown(tester).lines, [_conc(1, 'back')]);
+
+      // 「全部」仍是原来带行数的说法。
+      await pick(tester, null);
+      expect(find.textContaining('日志过长，仅显示最近 6 行'), findsOneWidget);
+      await _close(tester);
+    });
+
+    // 面板给每个以 \n 或裸 \r 结尾的片段各加一次前缀，历史日志只按 \n 切行，
+    // 进度条会让几个账号的片段挤在同一行里。
+    testWidgets('一行里夹着裸 \\r：每段归自己的账号，同账号只留最后一段', (tester) async {
+      final copied = _mockClipboard(tester);
+      final all = [
+        '${_conc(1, '10%')}\r${_conc(1, '20%')}\r${_conc(2, 'RESULT')}',
+        '没有前缀\r${_conc(1, 'done')}',
+      ];
+      final buffer = LogLineBuffer()..replaceAll(all);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      // #2 只出现在行中间，也要收进账号条。
+      expect(_account(2), findsOneWidget);
+
+      await pick(tester, 1);
+      expect(shown(tester).lines, [_conc(1, '20%'), _conc(1, 'done')]);
+      await pick(tester, 2);
+      expect(shown(tester).lines, [_conc(2, 'RESULT')]);
+
+      // 行数、复制、「全部」仍是原样的完整日志。
+      expect(find.text('任务 #7 · 2 行'), findsOneWidget);
+      await tester.tap(find.byKey(_copyKey));
+      await tester.pump();
+      expect(copied.last, all.join('\n'));
+      await pick(tester, null);
+      expect(identical(shown(tester), buffer), isTrue);
+      await _close(tester);
+    });
+
+    testWidgets('行尾是 \\r：多出来的空段忽略，内容不丢', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([
+          '${_conc(1, '50%')}\r${_conc(1, '100%')}\r',
+          '${_conc(2, 'ok')}\r',
+        ]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      await pick(tester, 1);
+      expect(shown(tester).lines, [_conc(1, '100%')]);
+      await pick(tester, 2);
+      expect(shown(tester).lines, [_conc(2, 'ok')]);
+      await _close(tester);
+    });
+
+    testWidgets('先选中再追加夹着 \\r 的行：与整份挑行同一套规则', (tester) async {
+      final buffer = LogLineBuffer()
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b')]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      await pick(tester, 2);
+
+      buffer.append([
+        '${_conc(1, '10%')}\r${_conc(2, '30%')}\r${_conc(2, '60%')}'
+            '\r${_conc(1, '20%')}',
+        '${_conc(1, '90%')}\r${_conc(3, 'new')}\r',
+      ]);
+      await _settle(tester);
+      final expected = [_conc(2, 'b'), _conc(2, '60%')];
+      expect(shown(tester).lines, expected);
+      expect(_account(3), findsOneWidget);
+
+      // 切走再切回来是整份重挑，结果要和增量追加的一样。
+      await pick(tester, 3);
+      expect(shown(tester).lines, [_conc(3, 'new')]);
+      await pick(tester, 2);
+      expect(shown(tester).lines, expected);
+      await _close(tester);
+    });
+
+    /// 选中 #2、打开页内搜索，再弹出 [keyboard] 高的键盘。
+    Future<LogLineBuffer> searchWithKeyboard(
+      WidgetTester tester,
+      Size size,
+      double keyboard,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final buffer = LogLineBuffer()
+        ..replaceAll([_conc(1, 'a'), _conc(2, 'b')]);
+      addTearDown(buffer.dispose);
+      await open(tester, buffer);
+      await pick(tester, 2);
+      await tester.tap(find.byTooltip('页内搜索'));
+      await _settle(tester);
+      expect(find.byKey(_accountBarKey), findsOneWidget);
+      tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+      await _settle(tester);
+      return buffer;
+    }
+
+    testWidgets('横屏搜索弹出键盘：账号条让位不溢出，选中保持，收起就恢复', (tester) async {
+      final buffer = await searchWithKeyboard(
+        tester,
+        const Size(800, 360),
+        160,
+      );
+      expect(tester.takeException(), isNull);
+      expect(tester.getSize(find.byType(LogView)).height, greaterThan(0));
+      expect(find.byKey(_accountBarKey), findsNothing);
+
+      // 账号条不在时照样只看 #2。
+      buffer.append([_conc(1, 'c'), _conc(2, 'd')]);
+      await _settle(tester);
+      expect(shown(tester).lines, [_conc(2, 'b'), _conc(2, 'd')]);
+
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await _settle(tester);
+      expect(find.byKey(_accountBarKey), findsOneWidget);
+      expect(isSelected(tester, 2), isTrue);
+      expect(shown(tester).lines, [_conc(2, 'b'), _conc(2, 'd')]);
+      expect(tester.takeException(), isNull);
+      await _close(tester);
+    });
+
+    testWidgets('竖屏搜索弹出键盘：放得下，账号条照常显示', (tester) async {
+      await searchWithKeyboard(tester, const Size(360, 640), 300);
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(_accountBarKey), findsOneWidget);
+      expect(isSelected(tester, 2), isTrue);
+      expect(tester.getSize(find.byType(LogView)).height, greaterThan(0));
       await _close(tester);
     });
   });

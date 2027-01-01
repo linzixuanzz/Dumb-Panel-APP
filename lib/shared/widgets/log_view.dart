@@ -61,6 +61,7 @@ class LogView extends StatefulWidget {
     this.truncatedHint,
     this.truncatedActionLabel,
     this.onTruncatedAction,
+    this.earlierTruncated = false,
   });
 
   final LogLineBuffer buffer;
@@ -86,6 +87,11 @@ class LogView extends StatefulWidget {
   final String? truncatedHint;
   final String? truncatedActionLabel;
   final VoidCallback? onTruncatedAction;
+
+  /// [buffer] 只是从另一份日志里挑出来的一部分、而那份日志已经丢掉了开头时
+  /// 置 true：缓冲区自己没丢行也要说明前面还有。丢掉的行里有多少该算在这里
+  /// 已经数不出来，所以只说「更早的部分」，不给行数。
+  final bool earlierTruncated;
 
   @override
   State<LogView> createState() => _LogViewState();
@@ -883,8 +889,11 @@ class _LogViewState extends State<LogView> {
           spacing: 4,
           children: [
             Text(
-              '日志过长，仅显示最近 ${widget.buffer.length} 行，'
-              '更早的 $dropped 行未显示${hint == null ? '' : '。$hint'}',
+              (widget.earlierTruncated
+                      ? '日志过长，更早的部分未显示'
+                      : '日志过长，仅显示最近 ${widget.buffer.length} 行，'
+                            '更早的 $dropped 行未显示') +
+                  (hint == null ? '' : '。$hint'),
               style: TextStyle(fontSize: 12, height: 1.5, color: muted),
             ),
             if (label != null && action != null)
@@ -969,7 +978,7 @@ class _LogViewState extends State<LogView> {
 
     final slivers = <Widget>[
       SliverToBoxAdapter(child: SizedBox(height: widget.padding.top)),
-      if (dropped > 0)
+      if (dropped > 0 || widget.earlierTruncated)
         SliverPadding(
           padding: horizontal,
           sliver: SliverToBoxAdapter(child: _buildTruncatedNotice(dropped)),

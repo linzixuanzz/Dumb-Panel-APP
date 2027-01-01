@@ -762,4 +762,23 @@ void main() {
       }, () => sse);
     });
   });
+
+  testWidgets('安装日志里碰巧有 conc 前缀的行：不出现账号条', (tester) async {
+    DioClient.instance.dio.httpClientAdapter = _fakePanel(() => 'installed');
+    final sse = FakeSseHttpClient(
+      (_) => sseResponse(
+        'data: [JD_COOKIE#1] a\n\ndata: [JD_COOKIE#2] b\n\n'
+        'event: done\ndata: installed\n\n',
+      ),
+    );
+    await http.runWithClient(() async {
+      await _openPage(tester);
+      expect(_buffer(tester).length, 2);
+      expect(
+        find.byKey(const Key('fullscreen-log-account-bar')),
+        findsNothing,
+      );
+      await _closePage(tester);
+    }, () => sse);
+  });
 }

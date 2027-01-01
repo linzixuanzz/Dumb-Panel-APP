@@ -275,6 +275,41 @@ class FullscreenLogIndex {
   }
 }
 
+/// conc 按账号并发时，服务端给每个账号进程的每行输出加的行首前缀
+/// `[变量名#序号] `。与面板网页 `web/src/utils/ansi.ts` 的
+/// `ACCOUNT_TAG_PATTERN` 逐字一致；「[按账号并发] …」这类说明行没有
+/// `#序号`，匹配不上。
+final RegExp _accountTagPattern = RegExp(r'^\[[^[\]\s#]+#(\d+)\] ');
+
+/// 行首的账号序号，没有前缀返回 null。
+int? _accountTagOf(String line) {
+  // 绝大多数行不以「[」开头，先比一个字符就能跳过正则。
+  if (!line.startsWith('[')) {
+    return null;
+  }
+  final digits = _accountTagPattern.firstMatch(line)?.group(1);
+  return digits == null ? null : int.tryParse(digits);
+}
+
+/// 一行里各账号的内容：(序号, 带前缀的文本)，没有前缀返回空表。
+///
+/// 服务端给每个以 \n 或裸 \r 结尾的片段各加一次前缀，而历史日志只按 \n
+/// 切行，进度条会让几个账号的片段挤在同一行，要按 \r 拆开各归各的。
+/// 同一个账号只留最后一段：终端里后面的刷新会盖掉前面的，面板网页也这样，
+/// 一条进度条才不会变成上千行。行尾 \r 后面的空段没有前缀，自然跳过。
+List<(int, String)> _accountPartsOf(String line) {
+  if (!line.contains('\r')) {
+    final tag = _accountTagOf(line);
+    return tag == null ? const [] : [(tag, line)];
+  }
+  final latest = <int, String>{};
+  for (final part in line.split('\r')) {
+    final tag = _accountTagOf(part);
+    if (tag != null) latest[tag] = part;
+  }
+  return [for (final MapEntry(:key, :value) in latest.entries) (key, value)];
+}
+
 /// 方案 1 · Nordic Calm 统一无底栏全屏沉浸式日志容器。
 class FullscreenLogScaffold extends StatefulWidget {
   const FullscreenLogScaffold({
@@ -285,6 +320,7 @@ class FullscreenLogScaffold extends StatefulWidget {
     required this.statusTone,
     required this.buffer,
     required this.loading,
+    this.enableAccountFilter = false,
     this.emptyMessage = '无日志内容',
     this.errorMessage,
     this.follow = true,
@@ -312,6 +348,12 @@ class FullscreenLogScaffold extends StatefulWidget {
   final FullscreenLogTone statusTone;
   final LogLineBuffer buffer;
   final bool loading;
+
+  /// 日志里出现至少两个 conc 账号前缀时，显示「全部 #1 #2 …」账号条
+  /// （面板 issue #211）。只给任务日志开：别的日志里碰巧长成这样的行不是账号。
+  ///
+  /// 只影响正文、搜索和首处报错；行数、复制、下载仍是完整日志。
+  final bool enableAccountFilter;
   final String emptyMessage;
 
   /// 非空时在正文顶上显示一条整宽的错误提示（珊瑚红墨色，不截断）。
@@ -394,6 +436,9 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
     with SingleTickerProviderStateMixin {
   static const double _footerGap = 8;
 
+  /// 搜索中弹出键盘后，键盘以上至少剩这么高才放得下账号条。
+  static const double _accountBarMinHeight = 300;
+
   final _logController = LogViewController();
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -413,6 +458,27 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
   String _searchQuery = '';
   int _matchCursor = 0;
 
+  /// 出现过的账号序号，升序。出现新序号时换一个新列表、不原地改：
+  /// [_bufferSignature] 靠引用判断账号条要不要重建。
+  ///
+  /// 行被裁掉后序号仍留着，选中它会说明「已超出显示范围」。
+  List<int> _accountTags = const [];
+  int _accountGeneration = -1;
+
+  /// 绝对行号：这之前的行已经看过账号前缀，逐行追加时不再重扫。
+  int _accountScannedUpTo = 0;
+
+  /// 用户点选的序号，null 为「全部」。它不一定正在生效（整段替换后可能暂时
+  /// 没有这个序号），实际显示的以 [_accountBuffer] 为准。
+  int? _selectedAccount;
+
+  /// 只放选中账号的行；null 时显示整份日志。各账号是独立进程，颜色只在自己的
+  /// 行之间延续，单独一个缓冲区才不会被别的账号交错的输出染色。
+  LogLineBuffer? _accountBuffer;
+
+  /// 正文、搜索、首处报错看的那份。
+  LogLineBuffer get _shownBuffer => _accountBuffer ?? widget.buffer;
+
   /// 上一次整页构建时，由缓冲区推出来的那几项界面状态。
   Object? _builtSignature;
 
@@ -431,7 +497,9 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
     if (!identical(oldWidget.buffer, widget.buffer)) {
       oldWidget.buffer.removeListener(_onBufferChanged);
       widget.buffer.addListener(_onBufferChanged);
-      _index.reset();
+      _accountGeneration = -1;
+      _selectedAccount = null;
+      _showAccountBuffer(null);
       _syncIndex();
     }
     if (oldWidget.statusTone != widget.statusTone) {
@@ -455,6 +523,7 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
   @override
   void dispose() {
     widget.buffer.removeListener(_onBufferChanged);
+    _accountBuffer?.dispose();
     _pulseController.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
@@ -483,6 +552,9 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
     final buf = widget.buffer;
     return (
       buf.isEmpty,
+      _accountTags,
+      _accountBuffer,
+      _accountBuffer?.isEmpty,
       _index.firstErrorLine != null,
       _index.matchCount,
       _matchCursor,
@@ -499,9 +571,79 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
     }
   }
 
+  /// 换正文显示的那份缓冲区（null 为整份日志），不再用的当场释放。
+  void _showAccountBuffer(LogLineBuffer? next) {
+    _accountBuffer?.dispose();
+    _accountBuffer = next;
+    _index.reset();
+    _matchCursor = 0;
+  }
+
+  void _selectAccount(int? tag) {
+    if (tag == _selectedAccount) return;
+    setState(() {
+      _selectedAccount = tag;
+      _showAccountBuffer(null);
+      _syncIndex();
+    });
+  }
+
+  /// 只看新来的行：收集账号序号，并把选中账号的行接到 [_accountBuffer]。
+  void _syncAccounts() {
+    if (!widget.enableAccountFilter) return;
+    final source = widget.buffer;
+    final dropped = source.droppedCount;
+    final total = source.totalCount;
+    final replaced = source.generation != _accountGeneration;
+    if (replaced) {
+      _accountGeneration = source.generation;
+      _accountScannedUpTo = 0;
+      _accountTags = const [];
+      // 清空意味着换了一次运行，旧选择不带过去；整段换成新内容（快照换成
+      // 完整日志）时保留，序号还在就接着只看它。
+      if (source.isEmpty) _selectedAccount = null;
+    }
+
+    final selected = _selectedAccount;
+    final fresh = <String>[];
+    for (var line = math.max(_accountScannedUpTo, dropped);
+        line < total;
+        line++) {
+      final raw = source.lineAt(line - dropped);
+      for (final (tag, text) in _accountPartsOf(raw)) {
+        if (!_accountTags.contains(tag)) {
+          _accountTags = [..._accountTags, tag]..sort();
+        }
+        if (tag == selected) fresh.add(text);
+      }
+    }
+    _accountScannedUpTo = total;
+
+    // 不足两个账号时账号条不显示，也就不能过滤，否则没有入口切回「全部」。
+    final active = _accountTags.length >= 2 && _accountTags.contains(selected);
+    final current = _accountBuffer;
+    if (!active) {
+      if (current != null) _showAccountBuffer(null);
+    } else if (current == null) {
+      // 刚选中（或选中的序号刚出现）：从还留着的行里整份挑一遍。
+      _showAccountBuffer(
+        LogLineBuffer(maxLines: source.maxLines)..append([
+          for (var i = 0; i < source.length; i++)
+            for (final (tag, text) in _accountPartsOf(source.lineAt(i)))
+              if (tag == selected) text,
+        ]),
+      );
+    } else if (replaced) {
+      current.replaceAll(fresh);
+    } else if (fresh.isNotEmpty) {
+      current.append(fresh);
+    }
+  }
+
   void _syncIndex() {
+    _syncAccounts();
     // 表头裁掉了几处命中，游标跟着往前挪，指的还是原来那一行。
-    final trimmed = _index.sync(widget.buffer);
+    final trimmed = _index.sync(_shownBuffer);
     final count = _index.matchCount;
     _matchCursor = count == 0
         ? 0
@@ -1049,6 +1191,125 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
     );
   }
 
+  /// 账号条：一行可横滑的胶囊「全部 #1 #2 …」。
+  Widget _buildAccountBar(LogSurfaceTheme logTheme, AppPalette logPalette) {
+    final shown = _accountBuffer == null ? null : _selectedAccount;
+    return Container(
+      key: const Key('fullscreen-log-account-bar'),
+      decoration: BoxDecoration(
+        color: logTheme.barBackground,
+        border: Border(bottom: BorderSide(color: logTheme.divider, width: 0.5)),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            for (final tag in <int?>[null, ..._accountTags])
+              _buildAccountChip(
+                logTheme,
+                logPalette,
+                tag,
+                selected: tag == shown,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAccountChip(
+    LogSurfaceTheme logTheme,
+    AppPalette logPalette,
+    int? tag, {
+    required bool selected,
+  }) {
+    final bg = selected ? logPalette.tint(logPalette.accent) : logPalette.fill;
+    final fg = logTheme.readable(
+      selected ? logPalette.accentInk : logTheme.mutedForeground,
+      on: Color.alphaBlend(bg, logTheme.barBackground),
+    );
+    return Semantics(
+      key: Key('fullscreen-log-account-${tag ?? 'all'}'),
+      container: true,
+      button: true,
+      selected: selected,
+      child: GestureDetector(
+        // 胶囊只有 28dp 高，命中区用约束撑到 44dp；留白处也要响应点击。
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _selectAccount(tag),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            minWidth: AppTapTarget.min,
+            minHeight: AppTapTarget.min,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(AppRadius.pill),
+                ),
+                child: Text(
+                  tag == null ? '全部' : '#$tag',
+                  style: AppText.tabular(
+                    TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: fg,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 选中的账号一行都没留下：它的输出全在已经丢掉的开头里。不能写成
+  /// 「无日志内容」，那会让人以为这个账号没跑。
+  Widget _buildAccountDropped(LogSurfaceTheme logTheme) {
+    final hint = widget.truncatedHint;
+    final label = widget.truncatedActionLabel;
+    final action = widget.onTruncatedAction;
+    final muted = logTheme.mutedForeground;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '这个账号的日志已超出显示范围',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 13.5, color: muted),
+            ),
+            if (hint != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  hint,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, height: 1.5, color: muted),
+                ),
+              ),
+            if (label != null && action != null)
+              TextButton(onPressed: action, child: Text(label)),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildErrorBanner(
     LogSurfaceTheme logTheme,
     AppPalette logPalette,
@@ -1288,6 +1549,21 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
         : _index.matchAt(_matchCursor);
     final errorMessage = widget.errorMessage?.trim() ?? '';
 
+    // 手机横屏搜索时键盘一弹，顶栏、搜索条、底栏之外再放一条 44dp 的账号条，
+    // 正文就被挤没了还会溢出：放不下时先让位，键盘收起自动回来。只是不显示，
+    // 选中的账号不动，过滤照常。
+    //
+    // 要在这里读：Scaffold 的 body 里 viewInsets 已经被去掉了。两个条件都
+    // 满足才读，别的日志页不会跟着键盘动画逐帧重建。
+    var showAccountBar = _accountTags.length >= 2;
+    if (showAccountBar && _searchOpen) {
+      final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+      if (keyboard > 0 &&
+          MediaQuery.sizeOf(context).height - keyboard < _accountBarMinHeight) {
+        showAccountBar = false;
+      }
+    }
+
     final overlayStyle = logTheme.isDark
         ? SystemUiOverlayStyle.light
         : SystemUiOverlayStyle.dark;
@@ -1307,6 +1583,7 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
                 canToggleNight: canToggleNight,
               ),
               if (_searchOpen) _buildSearchBar(logTheme, logPalette),
+              if (showAccountBar) _buildAccountBar(logTheme, logPalette),
               if (errorMessage.isNotEmpty)
                 _buildErrorBanner(logTheme, logPalette, errorMessage),
               Expanded(
@@ -1329,9 +1606,14 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
                             ),
                           ),
                         )
+                      : _shownBuffer.isEmpty
+                      ? _buildAccountDropped(logTheme)
                       : LogView(
+                          // 切换账号换一个全新的视图：滚动位置、选区、暂停跟随
+                          // 都是上一份内容的，留着对不上。
+                          key: ObjectKey(_accountBuffer),
                           controller: _logController,
-                          buffer: widget.buffer,
+                          buffer: _shownBuffer,
                           follow: widget.follow,
                           showLineNumbers: _showLineNumbers,
                           softWrap: _softWrap,
@@ -1352,6 +1634,9 @@ class _FullscreenLogScaffoldState extends State<FullscreenLogScaffold>
                           truncatedHint: widget.truncatedHint,
                           truncatedActionLabel: widget.truncatedActionLabel,
                           onTruncatedAction: widget.onTruncatedAction,
+                          earlierTruncated:
+                              _accountBuffer != null &&
+                              widget.buffer.droppedCount > 0,
                         ),
                 ),
               ),

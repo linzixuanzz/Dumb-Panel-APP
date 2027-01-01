@@ -3899,6 +3899,7 @@ class _TaskLiveLogPageState extends ConsumerState<TaskLiveLogPage> {
       statusLabel: _statusText,
       statusTone: _resolveLiveTone(),
       buffer: _log,
+      enableAccountFilter: true,
       loading: _loading,
       emptyMessage: _done ? '无日志内容' : '等待日志输出...',
       configuredBackgroundColor: _logBackgroundColor,

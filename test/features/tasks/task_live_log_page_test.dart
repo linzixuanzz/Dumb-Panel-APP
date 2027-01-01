@@ -1148,4 +1148,49 @@ void main() {
       await _closePage(tester);
     }, () => sse.client);
   });
+
+  testWidgets('conc 日志能按账号看（面板 #211）：快照换成 SSE 正文后选择还在，行照样接上', (
+    tester,
+  ) async {
+    DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter((options) {
+      if (options.path == ApiEndpoints.taskLiveLogs(_taskId)) {
+        return _liveLogs(
+          const ['[JD_COOKIE#1] b', '[JD_COOKIE#2] c'],
+          status: 2,
+        );
+      }
+      return jsonResponse(<String, dynamic>{});
+    });
+    final sse = _LiveSse();
+    Future<void> frames() async {
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+    }
+
+    await http.runWithClient(() async {
+      await _openPage(tester);
+      await tester.tap(find.byKey(const Key('fullscreen-log-account-2')));
+      await frames();
+      expect(_buffer(tester).lines, ['[JD_COOKIE#2] c']);
+
+      sse.push(
+        _historyFrame(const [
+          '[JD_COOKIE#2] a',
+          '[JD_COOKIE#1] b',
+          '[JD_COOKIE#2] c',
+        ]),
+      );
+      await frames();
+      sse.push(_liveLines(const ['[JD_COOKIE#1] d', '[JD_COOKIE#2] e']));
+      await frames();
+      expect(_buffer(tester).lines, [
+        '[JD_COOKIE#2] a',
+        '[JD_COOKIE#2] c',
+        '[JD_COOKIE#2] e',
+      ]);
+
+      await _closePage(tester);
+    }, () => sse.client);
+  });
 }

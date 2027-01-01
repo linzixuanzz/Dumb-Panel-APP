@@ -372,4 +372,43 @@ void main() {
       await _closePage(tester);
     });
   });
+
+  testWidgets('拉取日志（实时、详情）里碰巧有 conc 前缀的行：不出现账号条', (tester) async {
+    const lines = ['[JD_COOKIE#1] a', '[JD_COOKIE#2] b'];
+    final bar = find.byKey(const Key('fullscreen-log-account-bar'));
+    final sse = FakeSseHttpClient(
+      (_) => sseResponse('${_frames(lines)}event: done\ndata: finished\n\n'),
+    );
+    await http.runWithClient(() async {
+      await _pumpApp(
+        tester,
+        const SubscriptionPullStreamPage(subscriptionId: _subId),
+      );
+      expect(_lines(tester), lines);
+      expect(bar, findsNothing);
+      await _closePage(tester);
+    }, () => sse);
+
+    DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter(
+      (_) => jsonResponse({
+        'data': [
+          {
+            'id': 1,
+            'subscription_id': _subId,
+            'status': 0,
+            'content': lines.join('\n'),
+            'created_at': '2026-11-27T10:00:00+08:00',
+          },
+        ],
+        'total': 1,
+      }),
+    );
+    await _pumpApp(tester, const SubscriptionLogsPage(subscriptionId: _subId));
+    await tester.tap(find.textContaining('[JD_COOKIE#').first);
+    await _pumpFrames(tester);
+    expect(find.text('订阅拉取日志详情'), findsOneWidget);
+    expect(_lines(tester), lines);
+    expect(bar, findsNothing);
+    await _closePage(tester);
+  });
 }

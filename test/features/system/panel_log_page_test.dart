@@ -268,4 +268,21 @@ void main() {
     expect(_buffer(tester).lineAt(0), startsWith('[error]'));
     expect(find.text('系统日志'), findsOneWidget);
   });
+
+  testWidgets('面板日志里碰巧有 conc 前缀的行：不出现账号条', (tester) async {
+    DioClient.instance.dio.httpClientAdapter = FakeHttpAdapter(
+      (_) => jsonResponse({
+        'data': {
+          'logs': ['[JD_COOKIE#1] a', '[JD_COOKIE#2] b'],
+          'total': 2,
+        },
+      }),
+    );
+    await _openPage(tester);
+    expect(_buffer(tester).length, 2);
+    expect(
+      find.byKey(const Key('fullscreen-log-account-bar')),
+      findsNothing,
+    );
+  });
 }

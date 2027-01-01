@@ -420,4 +420,19 @@ void main() {
     await _polls(tester, 1);
     await _closePage(tester);
   });
+
+  testWidgets('调试输出里碰巧有 conc 前缀的行：不出现账号条', (tester) async {
+    final run = _FakeDebugRun(['[JD_COOKIE#1] a', '[JD_COOKIE#2] b'])
+      ..done = true
+      ..status = 'success'
+      ..exitCode = 0;
+    DioClient.instance.dio.httpClientAdapter = run.adapter;
+    await _openPage(tester);
+    expect(_buffer(tester).length, 2);
+    expect(
+      find.byKey(const Key('fullscreen-log-account-bar')),
+      findsNothing,
+    );
+    await _closePage(tester);
+  });
 }
