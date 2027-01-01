@@ -326,22 +326,33 @@ v2.0 立下的名字（`AppPalette`、`AppRadius.card`、`AppText` 等，契约�
 `lib/shared/widgets/fullscreen_log_scaffold.dart`。七个日志页都用它（清单见下文「日志正文」）：页面只持有 `LogLineBuffer`、状态文案和
 按钮回调，正文（`LogView`）、页内搜索、首处报错、复制、护眼暗底、底栏都在壳里。
 
-- **`errorMessage`**（`String?`，`:317-322`）：去掉首尾空白后非空时，在顶栏 / 搜索栏下方、正文上方显示一条整宽提示（`_buildErrorBanner`，
-  `:1052`）：错误图标 + 13 号字、不限行数不截断，底色 `tint(err)`，字用 `errInk` 经 `logTheme.readable` 保证 ≥ 4.5:1，带
+- **`errorMessage`**（`String?`，`:359-364`）：去掉首尾空白后非空时，在顶栏 / 搜索栏下方、正文上方显示一条整宽提示（`_buildErrorBanner`，
+  `:1313`）：错误图标 + 13 号字、不限行数不截断，底色 `tint(err)`，字用 `errInk` 经 `logTheme.readable` 保证 ≥ 4.5:1，带
   `Semantics(liveRegion)`，key `fullscreen-log-error-banner`。日志空不空都显示，`emptyMessage` 照常居中。断线、接口失败这类原因放这里，
   不要只塞进状态胶囊（96dp 宽、单行省略）或 `emptyMessage`（日志非空时看不见）。
-- **`menuBusy`**（默认 false，`:339-344`）：菜单里发起的慢操作（下载原始日志、兜底查任务命令）在跑时，`⋮`（key `fullscreen-log-menu`）
+- **`menuBusy`**（默认 false，`:382-386`）：菜单里发起的慢操作（下载原始日志、兜底查任务命令）在跑时，`⋮`（key `fullscreen-log-menu`）
   换成 18×18 小转圈，菜单照样能点开、复制等项照常可用。**只做反馈、不兼任锁**，防重入靠页面自己的状态位。`openScriptBusy` 同理：
   「跳脚本」芯片图标换成转圈，且不响应点击。
-- **复制提示在点击那一刻现算**（`_copyAll`，`:568`）：`buffer.droppedCount > 0` 时一律「已复制最近 N 行」（N = `buffer.length`），
+- **`enableAccountFilter`**（默认 false，v3.0.2，面板 issue #211）：日志里出现至少两个 `conc` 账号前缀 `[变量名#序号] ` 时，在顶栏 / 搜索栏下方
+  显示「全部 #1 #2 …」。**只给 `LogStreamPage` 和 `TaskLiveLogPage` 开**，别的日志里碰巧长成这样的行不是账号。默认「全部」；`desi` 没有标记，不猜。
+  - 匹配规则 `_accountTagPattern` 与面板 `web/src/utils/ansi.ts` 的 `ACCOUNT_TAG_PATTERN` 逐字一致，改一边要同步另一边。
+  - **先按裸 `\r` 拆段再认账号**（`_accountPartsOf`）：服务端给每个以 `\n` 或裸 `\r` 结尾的片段各加一次前缀，而历史日志只按 `\n` 切行，
+    进度条会让几个账号挤在同一行。只看行首会把别人的结果算到第一个账号头上。同一行里同一账号只留最后一段（等同终端覆盖）。
+  - 选中后正文、搜索、首处报错用单独的 `LogLineBuffer`（`_shownBuffer`）；行数、复制、下载仍是完整日志。行号与「已定位至第 N 行」按当前账号的内容数。
+  - 扫描是增量的（`_syncAccounts` 记 `generation` 与已扫到的绝对行号），账号条放进 `_bufferSignature`：没有新序号时逐行追加不整页重建、不重扫。
+  - 搜索打开且键盘以上剩余高度不足 `_accountBarMinHeight`（300dp，手机横屏）时账号条先让位，选中不变；否则正文被挤到 0 高并溢出。
+  - 源缓冲区丢过开头时给 `LogView` 传 `earlierTruncated: true`：只说「更早的部分未显示」，不给行数（丢掉的行里有多少属于这个账号已经数不出来）。
+  - **已知限制**：一次性 `replaceAll` 超过一万行时，只出现在已裁掉开头里的账号没有胶囊；若只剩一个序号，账号条不出现。
+  - 测试按 Key 找：`fullscreen-log-account-bar`、`fullscreen-log-account-all`、`fullscreen-log-account-<序号>`。
+- **复制提示在点击那一刻现算**（`_copyAll`，`:710`）：`buffer.droppedCount > 0` 时一律「已复制最近 N 行」（N = `buffer.length`），
   传了 `truncatedCopyHint` 就接成「已复制最近 N 行，<hint>」；没截断才用 `copySuccessToast ?? '日志已复制到剪贴板'`。底栏芯片与菜单里的
   复制项截断后也写「复制最近 N 行」。页面**不要在 build 时算截断文案传进来**：流式追加不重建页面，build 时算的文案到点击时早过期了。
-- **底栏工具芯片只在缩成图标时才带 `Tooltip`**（`:1508`，同 `AppChipButton`：带字形态再套一层，TalkBack 会读两遍）。底栏按宽度分四档
-  依次把芯片缩成 44dp 图标、收起「复制」（`_buildFooterRow`，`:1200`），最窄一档也放不下才横向滚动，「首处报错」始终在最左。
+- **底栏工具芯片只在缩成图标时才带 `Tooltip`**（`:1793`，同 `AppChipButton`：带字形态再套一层，TalkBack 会读两遍）。底栏按宽度分四档
+  依次把芯片缩成 44dp 图标、收起「复制」（`_buildFooterRow`，`:1461`），最窄一档也放不下才横向滚动，「首处报错」始终在最左。
   **测试按 Key 找，不要 `find.byTooltip('复制全部')`**（带字形态找不到）：`fullscreen-log-first-error` / `fullscreen-log-copy` /
   `fullscreen-log-open-script`；主按钮 `fullscreen-log-stop` / `fullscreen-log-rerun`；状态胶囊 `fullscreen-log-status-pill`；
   搜索计数 `fullscreen-log-search-count`。
-- 顶栏「护眼暗底」按钮只在底色本来是浅色时出现（深色主题且面板没配色、或面板配了深色日志底时隐藏，`:1281`）；`⋮` 菜单里的
+- 顶栏「护眼暗底」按钮只在底色本来是浅色时出现（深色主题且面板没配色、或面板配了深色日志底时隐藏，`:1542`）；`⋮` 菜单里的
   「独立护眼暗底 (#14161A)」一直在。深色主题下的页面测试要切它，改用浅色主题或走菜单。
 - 首处报错与搜索命中由 `FullscreenLogIndex`（`:175`）随追加增量维护，每行最多判两次，搜索不设命中上限。报错判定
   `looksLikeLogErrorLine`（`:147`）的关键词是共享常量 `kLogErrorKeywords`（`lib/shared/utils/log_error_keywords.dart`），与面板
@@ -603,7 +614,7 @@ v3.0 起所有日志页都经 `FullscreenLogScaffold`（见上文）用这一套
 | 回到底部 | 不跳很远的偏移（懒加载列表要把中间每一行都排一遍），而是锚点挪到 `total - 200`（`_kTailWindow`）、`_sliverGeneration++` 换掉两个列表的 key、按估算行高先 `jumpTo` 到尾段附近，帧后再贴底校正 | `_jumpToLatest` |
 | 跟随 | 距底 ≤ `kLogFollowTolerance`（32px）才算在底部；「用户在滚」只认手势（拖动的 `ScrollStartNotification.dragDetails`、滚轮 / 触控板的 `UserScrollNotification`），程序贴底不算；手指还在屏幕上时绝不 `jumpTo`（会打断手势） | `_handleScrollNotification`、`_stickToBottom` |
 | 暂缓裁剪 | 不跟随时 `holdTrim = true`：上限放宽到 2 倍、超了一次裁回 `maxLines`，否则每来一行眼前的内容就被往上推一行；`dispose` / 换缓冲区时复位成 false（缓冲区归页面所有，比视图活得久） | `LogLineBuffer.holdTrim`、`_setFollowing`、`dispose` |
-| 静态日志 | `follow: false`：从顶部开始，无跟随、无「回到底部」、不挂选区回调；按行号跳转过之后改按跳转锚点排布（`_jumpAnchored`），整段替换后回到顶部，见下文「按行号跳转的锚点」 | `LogView.follow`、`build` 里的 `useAnchor`（`log_view.dart:958`） |
+| 静态日志 | `follow: false`：从顶部开始，无跟随、无「回到底部」、不挂选区回调；按行号跳转过之后改按跳转锚点排布（`_jumpAnchored`），整段替换后回到顶部，见下文「按行号跳转的锚点」 | `LogView.follow`、`build` 里的 `useAnchor`（`log_view.dart:967`） |
 
 ### 契约：`LogLineBuffer` 用表头偏移裁剪（APP #15）
 
@@ -753,7 +764,7 @@ widget.buffer.holdTrim = !_following || hasSelection;   // _handleSelectionChang
 ### 约定：按行号跳转的锚点（v3.0 审查修复）
 
 **入口**：`LogViewController.jumpToAbsoluteLine(absoluteLine)`（`log_view.dart:35`，签名不变），全屏日志壳的「上一处 / 下一处匹配」
-「首处报错」都走它，实现在 `_jumpToAbsoluteLine`（`:262`）→ `_showFromLine`（`:278`）。
+「首处报错」都走它，实现在 `_jumpToAbsoluteLine`（`:268`）→ `_showFromLine`（`:284`）。
 
 **是什么**：
 
